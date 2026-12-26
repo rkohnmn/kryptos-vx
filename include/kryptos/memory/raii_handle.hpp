@@ -152,6 +152,13 @@ public:
         }
         data_ = static_cast<const uint8_t*>(MapViewOfFile(map_handle_, FILE_MAP_READ, 0, 0, 0));
         is_mapped_ = (data_ != nullptr);
+        if (!is_mapped_) {
+            CloseHandle(map_handle_);
+            map_handle_ = nullptr;
+            CloseHandle(file_handle_);
+            file_handle_ = INVALID_HANDLE_VALUE;
+            size_ = 0;
+        }
         return is_mapped_;
 #else
         fd_ = ::open(path.c_str(), O_RDONLY);

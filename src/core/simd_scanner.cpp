@@ -130,10 +130,10 @@ size_t SimdScanner::count_byte_avx2(const uint8_t* data, size_t len, uint8_t tar
 
 size_t SimdScanner::count_byte_avx512(const uint8_t* data, size_t len, uint8_t target) noexcept {
     if (!data || len == 0) return 0;
-    size_t count = 0;
-    size_t i = 0;
 
 #if defined(__AVX512BW__) && defined(__AVX512F__)
+    size_t count = 0;
+    size_t i = 0;
     const __m512i v_target = _mm512_set1_epi8(static_cast<char>(target));
     for (; i + 64 <= len; i += 64) {
         const __m512i chunk = _mm512_loadu_si512(reinterpret_cast<const void*>(data + i));

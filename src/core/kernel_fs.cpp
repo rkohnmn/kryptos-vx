@@ -203,8 +203,16 @@ std::vector<KernelFileEntry> KernelFs::enumerate_fast(
             if (nread <= 0) break;
 
             for (long bpos = 0; bpos < nread;) {
+                constexpr long kDirentHeaderBytes = 19; // d_ino + d_off + d_reclen + d_type
+                if (bpos + kDirentHeaderBytes >= nread) break;
                 const auto* d = reinterpret_cast<const linux_dirent64_raw*>(dent_buf.data() + bpos);
-                std::string_view name(d->d_name);
+                if (d->d_reclen < static_cast<unsigned short>(kDirentHeaderBytes + 1) ||
+                    bpos + static_cast<long>(d->d_reclen) > nread) {
+                    break;
+                }
+                const size_t name_bytes = static_cast<size_t>(d->d_reclen) - static_cast<size_t>(kDirentHeaderBytes);
+                const size_t name_len = ::strnlen(d->d_name, name_bytes);
+                std::string_view name(d->d_name, name_len);
                 bpos += d->d_reclen;
 
                 if (name == "." || name == "..") continue;
