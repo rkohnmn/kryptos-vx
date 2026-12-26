@@ -72,7 +72,11 @@ bool send_exact(int fd, const void* buf, size_t len) {
     const auto* p = static_cast<const uint8_t*>(buf);
     size_t sent = 0;
     while (sent < len) {
+#if defined(MSG_NOSIGNAL)
+        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+#else
         ssize_t n = ::send(fd, p + sent, len - sent, 0);
+#endif
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
@@ -141,6 +145,12 @@ AdbSessionReport AdbBridge::execute_over_tcp(
 #if !defined(_WIN32)
     int sock = ::socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return report;
+#if defined(__APPLE__)
+    {
+        int nosig = 1;
+        (void)::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+    }
+#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -280,6 +290,10 @@ AdbSessionReport AdbBridge::run_simulated_smart_tv_debloat(DeviceProfile profile
         socklen_t clen = sizeof(cli);
         int cfd = ::accept(srv_fd, reinterpret_cast<sockaddr*>(&cli), &clen);
         if (cfd >= 0) {
+#if defined(__APPLE__)
+            int nosig = 1;
+            (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
             AdbPacket pkt{};
             // Expect CNXN
             if (recv_adb_packet(cfd, pkt, 1500) && pkt.header.command == CMD_CNXN) {

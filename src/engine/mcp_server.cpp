@@ -32,6 +32,10 @@
     #include <unistd.h>
 #endif
 
+#if defined(__APPLE__)
+    #include <sys/socket.h>
+#endif
+
 namespace kryptos::engine {
 
 namespace {
@@ -172,7 +176,39 @@ JsonRpcRequest McpServer::parse_jsonrpc_request(std::string_view raw_json) {
     }
     req.profile_arg = extract_json_string(params_view, "profile");
 
-    const std::string max_tok_str = extract_json_string(params_view, "max_tokens");
+    std::string max_tok_str = extract_json_string(params_view, "max_tokens");
+    if (max_tok_str.empty()) {
+        // MCP clients send `max_tokens` as a JSON number, not a quoted string.
+        const std::string_view key = "\"max_tokens\"";
+        size_t tok_pos = params_view.find(key);
+        if (tok_pos != std::string_view::npos) {
+            tok_pos += key.size();
+            while (tok_pos < params_view.size() &&
+                   (params_view[tok_pos] == ' ' || params_view[tok_pos] == '\t' ||
+                    params_view[tok_pos] == '\n' || params_view[tok_pos] == '\r')) {
+                ++tok_pos;
+            }
+            if (tok_pos < params_view.size() && params_view[tok_pos] == ':') {
+                ++tok_pos;
+                while (tok_pos < params_view.size() &&
+                       (params_view[tok_pos] == ' ' || params_view[tok_pos] == '\t' ||
+                        params_view[tok_pos] == '\n' || params_view[tok_pos] == '\r')) {
+                    ++tok_pos;
+                }
+                size_t tok_end = tok_pos;
+                while (tok_end < params_view.size() &&
+                       params_view[tok_end] >= '0' && params_view[tok_end] <= '9') {
+                    ++tok_end;
+                }
+                if (tok_end > tok_pos) {
+                    max_tok_str = std::string(params_view.substr(tok_pos, tok_end - tok_pos));
+                } else if (tok_pos < params_view.size() && params_view[tok_pos] != '"') {
+                    req.valid = false;
+                    return req;
+                }
+            }
+        }
+    }
     if (!max_tok_str.empty()) {
         size_t requested = 0;
         const auto [end, err] = std::from_chars(
@@ -448,6 +484,12 @@ int McpServer::run_tcp_server(uint16_t port, size_t max_requests, uint16_t* boun
         socklen_t cli_len = sizeof(cli_addr);
         int cli_fd = ::accept(srv_fd, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
         if (cli_fd < 0) break;
+#if defined(__APPLE__)
+        {
+            int nosig = 1;
+            (void)::setsockopt(cli_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+        }
+#endif
 
         char buf[16384];
         std::string accum;
@@ -470,7 +512,11 @@ int McpServer::run_tcp_server(uint16_t port, size_t max_requests, uint16_t* boun
                 ++served;
                 if (!reply.empty()) {
                     reply += "\n";
+#if defined(MSG_NOSIGNAL)
+                    (void)::send(cli_fd, reply.data(), reply.size(), MSG_NOSIGNAL);
+#else
                     (void)::send(cli_fd, reply.data(), reply.size(), 0);
+#endif
                 }
                 if (max_requests > 0 && served >= max_requests) break;
             }

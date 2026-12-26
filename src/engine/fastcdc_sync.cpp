@@ -49,6 +49,8 @@ constexpr uint64_t FASTCDC_MASK_L = 0x0000590703530000ULL;
 
 constexpr uint8_t OP_MATCH_CHUNK   = 0x01;
 constexpr uint8_t OP_LITERAL_CHUNK = 0x02;
+constexpr uint32_t kMaxLanManifestHashes = 1u << 20;          // 1,048,576 hashes
+constexpr uint64_t kMaxLanPatchBytes = 256ull * 1024ull * 1024ull;
 
 void select_chunk_params(size_t total_len, size_t& min_c, size_t& avg_c, size_t& max_c) noexcept {
     if (total_len < 262144) {
@@ -67,7 +69,11 @@ bool send_all(int fd, const void* data, size_t len) {
     const auto* p = static_cast<const uint8_t*>(data);
     size_t sent = 0;
     while (sent < len) {
+#if defined(MSG_NOSIGNAL)
+        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+#else
         ssize_t n = ::send(fd, p + sent, len - sent, 0);
+#endif
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
@@ -357,6 +363,12 @@ LanSyncSessionReport FastCdcSync::run_lan_sync_session(
 #if !defined(_WIN32)
     int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv_fd < 0) return rep;
+#if defined(__APPLE__)
+    {
+        int nosig = 1;
+        (void)::setsockopt(srv_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+    }
+#endif
 
     int opt = 1;
     ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -383,13 +395,18 @@ LanSyncSessionReport FastCdcSync::run_lan_sync_session(
     // `KVXD` wire stream containing ONLY missing chunks, and transmits it over TCP.
     std::thread sender_thread([srv_fd, sender_updated_data]() {
         sockaddr_in cli{};
-        socklen_t clen = sizeof(cli);
-        int cfd = ::accept(srv_fd, reinterpret_cast<sockaddr*>(&cli), &clen);
+        socklen_t client_len = sizeof(cli);
+        int cfd = ::accept(srv_fd, reinterpret_cast<sockaddr*>(&cli), &client_len);
         if (cfd >= 0) {
+#if defined(__APPLE__)
+            int nosig = 1;
+            (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
             uint64_t receiver_len = 0;
             uint32_t known_count = 0;
             if (recv_all(cfd, &receiver_len, sizeof(uint64_t)) &&
-                recv_all(cfd, &known_count, sizeof(uint32_t))) {
+                recv_all(cfd, &known_count, sizeof(uint32_t)) &&
+                known_count <= kMaxLanManifestHashes) {
                 std::vector<uint64_t> known_hashes(known_count);
                 if (known_count == 0 || recv_all(cfd, known_hashes.data(), known_count * sizeof(uint64_t))) {
                     std::unordered_set<uint64_t> receiver_has(known_hashes.begin(), known_hashes.end());
@@ -432,6 +449,12 @@ LanSyncSessionReport FastCdcSync::run_lan_sync_session(
 
     // Receiver client: chunks local base file, sends 64-bit hash manifest, receives `KVXD` delta stream, and reconstructs
     int cli_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+#if defined(__APPLE__)
+    if (cli_fd >= 0) {
+        int nosig = 1;
+        (void)::setsockopt(cli_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+    }
+#endif
     sockaddr_in caddr{};
     caddr.sin_family = AF_INET;
     caddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -460,9 +483,10 @@ LanSyncSessionReport FastCdcSync::run_lan_sync_session(
         }
 
         uint64_t patch_len = 0;
-        if (recv_all(cli_fd, &patch_len, sizeof(uint64_t)) && patch_len > 0) {
-            std::string patch_blob(patch_len, '\0');
-            if (recv_all(cli_fd, patch_blob.data(), patch_len)) {
+        if (recv_all(cli_fd, &patch_len, sizeof(uint64_t)) &&
+            patch_len >= 16 && patch_len <= kMaxLanPatchBytes) {
+            std::string patch_blob(static_cast<size_t>(patch_len), '\0');
+            if (recv_all(cli_fd, patch_blob.data(), static_cast<size_t>(patch_len))) {
                 rep.wire_bytes_transmitted = sizeof(uint64_t) + sizeof(uint32_t) +
                                              m_count * sizeof(uint64_t) + patch_len;
                 std::string rebuilt = apply_delta_patch(receiver_base_data, patch_blob);
@@ -476,13 +500,19 @@ LanSyncSessionReport FastCdcSync::run_lan_sync_session(
                 for (uint32_t i = 0; i < n_chunks && pos < patch_blob.size(); ++i) {
                     uint8_t op = static_cast<uint8_t>(patch_blob[pos++]);
                     if (op == OP_MATCH_CHUNK) {
+                        if (patch_blob.size() - pos < sizeof(uint64_t)) break;
                         ++rep.chunks_reused_locally;
                         pos += sizeof(uint64_t);
-                    } else {
+                    } else if (op == OP_LITERAL_CHUNK) {
+                        if (patch_blob.size() - pos < sizeof(uint32_t)) break;
                         ++rep.chunks_fetched_over_lan;
                         uint32_t clen = 0;
                         std::memcpy(&clen, patch_blob.data() + pos, sizeof(uint32_t));
-                        pos += sizeof(uint32_t) + clen;
+                        pos += sizeof(uint32_t);
+                        if (clen > patch_blob.size() - pos) break;
+                        pos += clen;
+                    } else {
+                        break;
                     }
                 }
             }

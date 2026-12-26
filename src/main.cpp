@@ -7,6 +7,7 @@
 //   • Phase 4 "Apex"     : FastCDC Rolling Gear Hash Deduplication & PE/ELF/Mach-O Profiler
 // ═══════════════════════════════════════════════════════════════════════════════
 
+#include "kryptos/cli_parse.hpp"
 #include "kryptos/core/kernel_fs.hpp"
 #include "kryptos/core/simd_scanner.hpp"
 #include "kryptos/core/soa_index.hpp"
@@ -129,15 +130,31 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--out" && i + 1 < args.size()) {
             out_file = std::string(args[++i]);
         } else if (arg == "--max-tokens" && i + 1 < args.size()) {
-            max_tokens = static_cast<size_t>(std::stoull(std::string(args[++i])));
+            uint64_t parsed = 0;
+            if (!kryptos::parse_u64_strict(args[++i], parsed)) {
+                std::cerr << "Error: `--max-tokens` requires a non-negative integer.\n";
+                return 2;
+            }
+            max_tokens = static_cast<size_t>(parsed);
         } else if (arg == "--tcp-port" && i + 1 < args.size()) {
-            mcp_tcp_port = static_cast<uint16_t>(std::stoul(std::string(args[++i])));
+            if (!kryptos::parse_port_strict(args[++i], mcp_tcp_port)) {
+                std::cerr << "Error: `--tcp-port` requires an integer in 0..65535.\n";
+                return 2;
+            }
         } else if (arg == "--oneshot" && i + 1 < args.size()) {
             mcp_oneshot_json = std::string(args[++i]);
         } else if (arg == "--timeout-ms" && i + 1 < args.size()) {
-            watch_timeout_ms = static_cast<uint32_t>(std::stoul(std::string(args[++i])));
+            if (!kryptos::parse_u32_strict(args[++i], watch_timeout_ms)) {
+                std::cerr << "Error: `--timeout-ms` requires a 32-bit unsigned integer.\n";
+                return 2;
+            }
         } else if (arg == "--threads" && i + 1 < args.size()) {
-            num_threads = static_cast<size_t>(std::stoull(std::string(args[++i])));
+            uint64_t parsed = 0;
+            if (!kryptos::parse_u64_strict(args[++i], parsed)) {
+                std::cerr << "Error: `--threads` requires a non-negative integer.\n";
+                return 2;
+            }
+            num_threads = static_cast<size_t>(parsed);
         } else if (arg == "--profile" && i + 1 < args.size()) {
             profile_str = std::string(args[++i]);
         } else if (!arg.starts_with("-")) {
@@ -192,7 +209,10 @@ int main(int argc, char* argv[]) {
         const auto colon = endpoint.find(':');
         if (colon != std::string::npos) {
             host = endpoint.substr(0, colon);
-            port = static_cast<uint16_t>(std::stoul(endpoint.substr(colon + 1)));
+            if (!kryptos::parse_port_strict(endpoint.substr(colon + 1), port)) {
+                std::cerr << "Error: ADB endpoint port must be an integer in 0..65535.\n";
+                return 2;
+            }
         }
 
         const auto rules = kryptos::engine::Debloater::get_curated_device_rules(prof);

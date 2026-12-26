@@ -372,8 +372,14 @@ int TrigramWatcherEngine::run_watcher_daemon(
         if (len <= 0) continue;
 
         for (char* ptr = buf; ptr < buf + len;) {
+            if (static_cast<size_t>(buf + len - ptr) < sizeof(struct inotify_event)) break;
             const auto* ev = reinterpret_cast<const struct inotify_event*>(ptr);
-            ptr += sizeof(struct inotify_event) + ev->len;
+            const size_t event_bytes = sizeof(struct inotify_event) + ev->len;
+            if (event_bytes < sizeof(struct inotify_event) ||
+                static_cast<size_t>(buf + len - ptr) < event_bytes) {
+                break;
+            }
+            ptr += event_bytes;
 
             if (ev->len == 0 || (ev->mask & IN_ISDIR)) continue;
             auto dir_it = wd_to_path.find(ev->wd);

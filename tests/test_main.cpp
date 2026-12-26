@@ -3,6 +3,7 @@
 // Compliant with SASMP v1.3.0 (memcpp.md, buildcpp.md, optimcpop.md, SKILL 7)
 // ═══════════════════════════════════════════════════════════════════════════════
 
+#include "kryptos/cli_parse.hpp"
 #include "kryptos/core/kernel_fs.hpp"
 #include "kryptos/core/simd_scanner.hpp"
 #include "kryptos/core/soa_index.hpp"
@@ -691,6 +692,86 @@ KRYPTOS_VX_TEST(test_cross_device_tcp_lan_zero_copy_sync) {
     KRYPTOS_VX_ASSERT(sync_rep.chunks_reused_locally > sync_rep.chunks_fetched_over_lan);
 }
 
+// Malformed ELF/PE/Mach-O headers must not overflow offsets or crash the profiler.
+KRYPTOS_VX_TEST(test_binary_profiler_rejects_overflowing_headers) {
+    using kryptos::engine::BinaryFormat;
+    using kryptos::engine::BinaryProfiler;
+
+    std::vector<uint8_t> elf(128, 0);
+    elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F'; elf[4] = 2;
+    uint64_t shoff = UINT64_MAX - 8;
+    uint16_t shentsize = 64;
+    uint16_t shnum = 2;
+    uint16_t shstrndx = 1;
+    std::memcpy(elf.data() + 40, &shoff, 8);
+    std::memcpy(elf.data() + 58, &shentsize, 2);
+    std::memcpy(elf.data() + 60, &shnum, 2);
+    std::memcpy(elf.data() + 62, &shstrndx, 2);
+    const auto elf_rep = BinaryProfiler::profile_buffer(elf.data(), elf.size(), "overflow.elf");
+    KRYPTOS_VX_ASSERT(elf_rep.format == BinaryFormat::Elf64);
+    KRYPTOS_VX_ASSERT(elf_rep.sections.empty());
+
+    std::vector<uint8_t> pe(128, 0);
+    pe[0] = 'M'; pe[1] = 'Z';
+    uint32_t pe_off = 0xFFFFFFF0u;
+    std::memcpy(pe.data() + 0x3C, &pe_off, 4);
+    const auto pe_rep = BinaryProfiler::profile_buffer(pe.data(), pe.size(), "overflow.exe");
+    KRYPTOS_VX_ASSERT(pe_rep.format == BinaryFormat::Unknown);
+    KRYPTOS_VX_ASSERT(pe_rep.sections.empty());
+
+    std::vector<uint8_t> macho(256, 0);
+    uint32_t magic = 0xFEEDFACFu;
+    uint32_t ncmds = 1;
+    std::memcpy(macho.data() + 0, &magic, 4);
+    std::memcpy(macho.data() + 16, &ncmds, 4);
+    uint32_t cmd = 0x19u;
+    uint32_t cmdsize = 72 + 80;
+    uint32_t nsects = 1;
+    std::memcpy(macho.data() + 32, &cmd, 4);
+    std::memcpy(macho.data() + 36, &cmdsize, 4);
+    std::memcpy(macho.data() + 32 + 64, &nsects, 4);
+    uint64_t msec_size = UINT64_MAX - 10;
+    uint32_t msec_off = 32;
+    std::memcpy(macho.data() + 32 + 72 + 40, &msec_size, 8);
+    std::memcpy(macho.data() + 32 + 72 + 48, &msec_off, 4);
+    const auto macho_rep = BinaryProfiler::profile_buffer(macho.data(), macho.size(), "overflow.macho");
+    KRYPTOS_VX_ASSERT(macho_rep.format == BinaryFormat::MachO64);
+    KRYPTOS_VX_ASSERT(macho_rep.sections.size() == 1);
+    KRYPTOS_VX_ASSERT(macho_rep.sections[0].shannon_entropy == 0.0);
+}
+
+KRYPTOS_VX_TEST(test_cli_strict_integer_parsing) {
+    uint64_t u64 = 0;
+    uint32_t u32 = 0;
+    uint16_t port = 0;
+    KRYPTOS_VX_ASSERT(kryptos::parse_u64_strict("128000", u64) && u64 == 128000);
+    KRYPTOS_VX_ASSERT(!kryptos::parse_u64_strict("abc", u64));
+    KRYPTOS_VX_ASSERT(!kryptos::parse_u64_strict("", u64));
+    KRYPTOS_VX_ASSERT(!kryptos::parse_u64_strict("12x", u64));
+    KRYPTOS_VX_ASSERT(!kryptos::parse_u64_strict("-1", u64));
+    KRYPTOS_VX_ASSERT(kryptos::parse_u32_strict("2000", u32) && u32 == 2000);
+    KRYPTOS_VX_ASSERT(!kryptos::parse_u32_strict("4294967296", u32));
+    KRYPTOS_VX_ASSERT(kryptos::parse_port_strict("5555", port) && port == 5555);
+    KRYPTOS_VX_ASSERT(!kryptos::parse_port_strict("999999", port));
+    KRYPTOS_VX_ASSERT(!kryptos::parse_port_strict("notaport", port));
+}
+
+KRYPTOS_VX_TEST(test_mcp_numeric_max_tokens_argument) {
+    kryptos::engine::McpServer mcp(".");
+    const auto numeric = mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kryptos_pack_context","arguments":{"max_tokens":100}}})"
+    );
+    KRYPTOS_VX_ASSERT(numeric.find("Token Budget: 100") != std::string::npos);
+    const auto quoted = mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kryptos_pack_context","arguments":{"max_tokens":"100"}}})"
+    );
+    KRYPTOS_VX_ASSERT(quoted.find("Token Budget: 100") != std::string::npos);
+    const auto invalid = mcp.handle_jsonrpc_message(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kryptos_pack_context","arguments":{"max_tokens":true}}})"
+    );
+    KRYPTOS_VX_ASSERT(invalid.find("\"error\"") != std::string::npos);
+}
+
 // 18. Phase 4 v3.0 "Apex": ELF64 Symbol Table Hotspot Extraction (`.symtab` / `.dynsym`)
 KRYPTOS_VX_TEST(test_elf64_symbol_table_hotspot_extraction) {
     const auto bytes = make_elf64_fixture(128);
@@ -733,6 +814,9 @@ int main() {
     KRYPTOS_VX_RUN_TEST(test_kvxd_rejects_corrupt_patch_headers);
     KRYPTOS_VX_RUN_TEST(test_cross_device_tcp_lan_zero_copy_sync);
     KRYPTOS_VX_RUN_TEST(test_elf64_symbol_table_hotspot_extraction);
+    KRYPTOS_VX_RUN_TEST(test_binary_profiler_rejects_overflowing_headers);
+    KRYPTOS_VX_RUN_TEST(test_cli_strict_integer_parsing);
+    KRYPTOS_VX_RUN_TEST(test_mcp_numeric_max_tokens_argument);
 
     std::cout << "────────────────────────────────────────────────────────────────────────────────\n"
               << "  Passed: " << g_tests_passed << " | Failed: " << g_tests_failed << "\n";

@@ -153,6 +153,12 @@ void classify_section_bucket(
     }
 }
 
+// Overflow-safe: true iff [offset, offset+size) lies entirely inside [0, len).
+bool range_in_bounds(uint64_t offset, uint64_t size, size_t len) noexcept {
+    return offset <= static_cast<uint64_t>(len) &&
+           size <= static_cast<uint64_t>(len) - offset;
+}
+
 } // namespace
 
 std::string_view BinaryProfiler::format_name(BinaryFormat fmt) noexcept {
@@ -189,26 +195,35 @@ BinaryProfileReport BinaryProfiler::profile_buffer(
         else if (ehdr.e_machine == 183) rep.architecture = "ARM64 (AArch64)";
         else rep.architecture = "ELF Machine " + std::to_string(ehdr.e_machine);
 
+        const uint64_t sh_table_bytes =
+            static_cast<uint64_t>(ehdr.e_shnum) * static_cast<uint64_t>(ehdr.e_shentsize);
         if (ehdr.e_shoff > 0 &&
             ehdr.e_shentsize >= sizeof(Elf64ShdrRaw) &&
-            ehdr.e_shoff + static_cast<uint64_t>(ehdr.e_shnum) * ehdr.e_shentsize <= len) {
+            range_in_bounds(ehdr.e_shoff, sh_table_bytes, len)) {
 
             const char* shstrtab = nullptr;
             size_t shstrtab_len = 0;
             if (ehdr.e_shstrndx < ehdr.e_shnum) {
-                Elf64ShdrRaw str_shdr{};
-                std::memcpy(&str_shdr, data + ehdr.e_shoff + static_cast<size_t>(ehdr.e_shstrndx) * ehdr.e_shentsize, sizeof(Elf64ShdrRaw));
-                if (str_shdr.sh_offset + str_shdr.sh_size <= len) {
-                    shstrtab = reinterpret_cast<const char*>(data + str_shdr.sh_offset);
-                    shstrtab_len = static_cast<size_t>(str_shdr.sh_size);
+                const uint64_t str_shdr_off =
+                    ehdr.e_shoff + static_cast<uint64_t>(ehdr.e_shstrndx) * ehdr.e_shentsize;
+                if (range_in_bounds(str_shdr_off, sizeof(Elf64ShdrRaw), len)) {
+                    Elf64ShdrRaw str_shdr{};
+                    std::memcpy(&str_shdr, data + str_shdr_off, sizeof(Elf64ShdrRaw));
+                    if (range_in_bounds(str_shdr.sh_offset, str_shdr.sh_size, len)) {
+                        shstrtab = reinterpret_cast<const char*>(data + str_shdr.sh_offset);
+                        shstrtab_len = static_cast<size_t>(str_shdr.sh_size);
+                    }
                 }
             }
 
             std::vector<BinarySymbolHotspot> all_symbols;
 
             for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
+                const uint64_t shdr_off =
+                    ehdr.e_shoff + static_cast<uint64_t>(i) * ehdr.e_shentsize;
+                if (!range_in_bounds(shdr_off, sizeof(Elf64ShdrRaw), len)) break;
                 Elf64ShdrRaw shdr{};
-                std::memcpy(&shdr, data + ehdr.e_shoff + static_cast<size_t>(i) * ehdr.e_shentsize, sizeof(Elf64ShdrRaw));
+                std::memcpy(&shdr, data + shdr_off, sizeof(Elf64ShdrRaw));
                 if (shdr.sh_size == 0) continue;
 
                 std::string sname = "<section_" + std::to_string(i) + ">";
@@ -223,17 +238,22 @@ BinaryProfileReport BinaryProfiler::profile_buffer(
                 // Parse ELF64 symbol tables (SHT_SYMTAB == 2, SHT_DYNSYM == 11)
                 if ((shdr.sh_type == 2 || shdr.sh_type == 11) &&
                     shdr.sh_link < ehdr.e_shnum &&
-                    shdr.sh_offset + shdr.sh_size <= len) {
+                    range_in_bounds(shdr.sh_offset, shdr.sh_size, len)) {
+                    const uint64_t link_off =
+                        ehdr.e_shoff + static_cast<uint64_t>(shdr.sh_link) * ehdr.e_shentsize;
+                    if (range_in_bounds(link_off, sizeof(Elf64ShdrRaw), len)) {
                     Elf64ShdrRaw sym_str_shdr{};
-                    std::memcpy(&sym_str_shdr, data + ehdr.e_shoff + static_cast<size_t>(shdr.sh_link) * ehdr.e_shentsize, sizeof(Elf64ShdrRaw));
-                    if (sym_str_shdr.sh_offset + sym_str_shdr.sh_size <= len) {
+                    std::memcpy(&sym_str_shdr, data + link_off, sizeof(Elf64ShdrRaw));
+                    if (range_in_bounds(sym_str_shdr.sh_offset, sym_str_shdr.sh_size, len)) {
                         const char* sym_strtab = reinterpret_cast<const char*>(data + sym_str_shdr.sh_offset);
                         const size_t sym_strtab_len = static_cast<size_t>(sym_str_shdr.sh_size);
                         const size_t sym_count = static_cast<size_t>(shdr.sh_size) / sizeof(Elf64SymRaw);
 
                         for (size_t k = 0; k < sym_count; ++k) {
+                            const uint64_t sym_off = shdr.sh_offset + static_cast<uint64_t>(k) * sizeof(Elf64SymRaw);
+                            if (!range_in_bounds(sym_off, sizeof(Elf64SymRaw), len)) break;
                             Elf64SymRaw sym{};
-                            std::memcpy(&sym, data + shdr.sh_offset + k * sizeof(Elf64SymRaw), sizeof(Elf64SymRaw));
+                            std::memcpy(&sym, data + sym_off, sizeof(Elf64SymRaw));
                             ++rep.total_symbols_count;
                             if (sym.st_size == 0 || sym.st_name == 0 || sym.st_name >= sym_strtab_len) continue;
 
@@ -253,12 +273,13 @@ BinaryProfileReport BinaryProfiler::profile_buffer(
                             });
                         }
                     }
+                    }
                 }
 
                 // SHT_NOBITS == 8 (.bss occupies virtual size, not disk bytes)
                 const uint64_t disk_sz = (shdr.sh_type == 8) ? 0 : shdr.sh_size;
                 double ent = 0.0;
-                if (disk_sz > 0 && shdr.sh_offset + disk_sz <= len) {
+                if (disk_sz > 0 && range_in_bounds(shdr.sh_offset, disk_sz, len)) {
                     ent = core::SimdScanner::compute_entropy(
                         data + shdr.sh_offset,
                         static_cast<size_t>(std::min<uint64_t>(disk_sz, 32768))
@@ -310,7 +331,8 @@ BinaryProfileReport BinaryProfiler::profile_buffer(
     else if (data[0] == 'M' && data[1] == 'Z') {
         uint32_t pe_off = 0;
         std::memcpy(&pe_off, data + 0x3C, sizeof(uint32_t));
-        if (pe_off + 4 + sizeof(PeImageFileHeaderRaw) <= len &&
+        const uint64_t pe_header_bytes = 4 + sizeof(PeImageFileHeaderRaw);
+        if (range_in_bounds(pe_off, pe_header_bytes, len) &&
             data[pe_off] == 'P' && data[pe_off + 1] == 'E' &&
             data[pe_off + 2] == 0 && data[pe_off + 3] == 0) {
 
@@ -325,8 +347,10 @@ BinaryProfileReport BinaryProfiler::profile_buffer(
 
             rep.total_symbols_count = fhdr.NumberOfSymbols;
 
-            const size_t sec_table_off = pe_off + 4 + sizeof(PeImageFileHeaderRaw) + fhdr.SizeOfOptionalHeader;
-            if (sec_table_off + static_cast<size_t>(fhdr.NumberOfSections) * sizeof(PeSectionHeaderRaw) <= len) {
+            const uint64_t sec_table_off = static_cast<uint64_t>(pe_off) + pe_header_bytes + fhdr.SizeOfOptionalHeader;
+            const uint64_t sec_table_bytes =
+                static_cast<uint64_t>(fhdr.NumberOfSections) * sizeof(PeSectionHeaderRaw);
+            if (range_in_bounds(sec_table_off, sec_table_bytes, len)) {
                 for (uint16_t i = 0; i < fhdr.NumberOfSections; ++i) {
                     PeSectionHeaderRaw sh{};
                     std::memcpy(&sh, data + sec_table_off + static_cast<size_t>(i) * sizeof(PeSectionHeaderRaw), sizeof(PeSectionHeaderRaw));
@@ -336,7 +360,7 @@ BinaryProfileReport BinaryProfiler::profile_buffer(
                     const uint64_t disk_sz = sh.SizeOfRawData;
 
                     double ent = 0.0;
-                    if (disk_sz > 0 && sh.PointerToRawData + disk_sz <= len) {
+                    if (disk_sz > 0 && range_in_bounds(sh.PointerToRawData, disk_sz, len)) {
                         ent = core::SimdScanner::compute_entropy(
                             data + sh.PointerToRawData,
                             static_cast<size_t>(std::min<uint64_t>(disk_sz, 32768))
@@ -376,14 +400,16 @@ BinaryProfileReport BinaryProfiler::profile_buffer(
             for (uint32_t c = 0; c < mhdr.ncmds && cmd_off + sizeof(MachLoadCommandRaw) <= len; ++c) {
                 MachLoadCommandRaw lcmd{};
                 std::memcpy(&lcmd, data + cmd_off, sizeof(MachLoadCommandRaw));
-                if (lcmd.cmdsize < sizeof(MachLoadCommandRaw) || cmd_off + lcmd.cmdsize > len) break;
+                if (lcmd.cmdsize < sizeof(MachLoadCommandRaw) ||
+                    !range_in_bounds(cmd_off, lcmd.cmdsize, len)) break;
 
-                if (lcmd.cmd == 0x19U && cmd_off + sizeof(MachSegmentCommand64Raw) <= len) {
+                if (lcmd.cmd == 0x19U && range_in_bounds(cmd_off, sizeof(MachSegmentCommand64Raw), len)) {
                     MachSegmentCommand64Raw seg{};
                     std::memcpy(&seg, data + cmd_off, sizeof(MachSegmentCommand64Raw));
                     size_t sec_off = cmd_off + sizeof(MachSegmentCommand64Raw);
 
                     for (uint32_t s = 0; s < seg.nsects && sec_off + sizeof(MachSection64Raw) <= cmd_off + lcmd.cmdsize; ++s) {
+                        if (!range_in_bounds(sec_off, sizeof(MachSection64Raw), len)) break;
                         MachSection64Raw sec{};
                         std::memcpy(&sec, data + sec_off, sizeof(MachSection64Raw));
                         sec_off += sizeof(MachSection64Raw);
@@ -391,7 +417,7 @@ BinaryProfileReport BinaryProfiler::profile_buffer(
                         std::string sname(sec.sectname, ::strnlen(sec.sectname, 16));
                         const uint64_t disk_sz = sec.size;
                         double ent = 0.0;
-                        if (disk_sz > 0 && sec.offset + disk_sz <= len) {
+                        if (disk_sz > 0 && range_in_bounds(sec.offset, disk_sz, len)) {
                             ent = core::SimdScanner::compute_entropy(
                                 data + sec.offset,
                                 static_cast<size_t>(std::min<uint64_t>(disk_sz, 32768))
